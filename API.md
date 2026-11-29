@@ -70,12 +70,19 @@ production the call does nothing and returns `undefined`.
 | -------------------- | ----------------------------------------------------------- |
 | `[TAG]`              | leading tag blocks, used by the filter                      |
 | `%t %j %J %o %O %s`  | result renderers                                            |
-| `%x %v %p ...`       | meta placeholders (replace the layout), see the README      |
+| `%x %v %p %D ...`    | meta placeholders (replace the layout), see the README; `%D` is `YYYY-MM-DD hh:mm:ss` in local time, `%T` is ISO UTC |
 | `<codes>`            | style markup, e.g. `<hy>`, `<r>`, `<0>`                     |
+| `%q`                 | marker: keep the entry out of the log file (prints nothing) |
 | `%%`, `<<`           | literal `%` and `<`                                         |
 
 Style codes (`StyleCode`): `0` reset, `h` bold, `d` dim, `u` underline;
 foreground `k r g y b m c w`; background `K R G Y B M C W`.
+
+`%q` is a marker like style markup: it is removed from the title, never counts as
+a placeholder (the layout and template precedence do not change) and has no
+effect on the terminal or on `logger`. It only skips the log file (see
+[Log file](#log-file-file)); `%%q` is a literal `%q`. Tags can also come from the
+`tags` option (see [Tags option](#tags-option)).
 
 Style markup is parsed once per label (cached) and only in the title. It is
 removed, and no escape code is written, when colors are disabled. It never
@@ -92,7 +99,7 @@ starts with `<` but is not a valid style tag (`Array<string>`) is literal.
 | `debuggy.reset()`                | Restore the filter from `DEBUGGY` (or `*` when unset)        |
 | `debuggy.enabled(tag)`           | Whether a single tag is currently active                     |
 
-`tags` is a string (comma or whitespace separated) or an array. Pattern syntax:
+`tags` is a string (comma, `|` or whitespace separated) or an array. Pattern syntax:
 
 | Pattern  | Meaning                                         |
 | -------- | ----------------------------------------------- |
@@ -189,7 +196,7 @@ Templates run when the value settles.
 ## Configuration
 
 ```ts
-debuggy.configure(options: Partial<GlobalOptions>): void
+debuggy.configure(options: Partial<GlobalOptions>): void   // GlobalOptions has no `tags`
 debuggy.create<T extends string = string, Req extends boolean = false>(
   defaults?: DebuggyOptions,
 ): TypedDebuggy<T, Req>
@@ -203,6 +210,121 @@ returns the root `debuggy`.
 ### `DebuggyOptions`
 
 See the options table in the [README](./README.md#options).
+
+### Tags option
+
+```ts
+tags?: string | readonly string[]   // DebuggyOptions; create() and per call, not configure()
+```
+
+Adds tags to every label of an instance or of one call, so labels need no
+`[TAG]` blocks:
+
+```ts
+const sql = debuggy.create({ tags: "SQL" });
+const http = debuggy.create({ tags: "HTTP|GET", file: "logs/HTTP.log" });
+const api = debuggy.create({ tags: ["API, V2", "UI|FORM"] });
+
+sql("users")(query());                         // [SQL] users
+debuggy("save", { tags: "AUDIT" })(write());   // [AUDIT] save
+```
+
+| Aspect           | Behavior                                                                  |
+| ---------------- | ------------------------------------------------------------------------- |
+| Separators       | comma, `\|` or whitespace, in a string or in each array element           |
+| Valid tags       | `A-Z a-z 0-9 _ . : -`; an invalid tag is ignored with one warning         |
+| Effective tags   | instance tags, then call tags, then label tags; duplicates are dropped    |
+| Chained `create` | tags accumulate: `create({ tags: "DB" }).create({ tags: "SLOW" })` is `DB, SLOW` |
+| Used by          | the filter, the output prefix, `entry.tags`, `ctx.tags`, `{tag}` log files |
+| Filter           | an instance with tags is active when any effective tag matches the filter, not only when it contains `*` |
+| `configure()`    | not available (`GlobalOptions` omits `tags`)                              |
+| Production       | no-op like every other option                                             |
+
+Types: `create({ tags })` returns a function that does not require tags in the
+labels, even with `requireTag` or `create<T, true>()` inferred from the call. When
+`T` is a union, every value of `tags` (also inside `"A|B"` strings) must be a
+member of `T`. A `tags` option on a single call does not relax the label
+requirement.
+
+### Log file (`file`)
+
+```ts
+interface LogFileOptions {
+  path: string;       // relative to process.cwd() or absolute; supports {date} and {tag}
+  append?: boolean;   // default true; false truncates once per process
+  console?: boolean;  // default true; also write to stderr
+  stamp?: boolean;    // default true; prefix the first line with YYYY-MM-DD hh:mm:ss
+}
+
+// DebuggyOptions
+file?: string | false | LogFileOptions;
+```
+
+A string is shorthand for `{ path }`; `false` disables an inherited file. The
+environment variable `DEBUGGY_FILE` sets a default path. The option follows the
+usual precedence (per call > `create()` > `configure()` > environment).
+
+The file mirrors the text that goes to stderr: layouts and `ctx.write()` of
+templates, without colors. Behavior:
+
+| Aspect            | Behavior                                                                 |
+| ----------------- | ------------------------------------------------------------------------ |
+| Production        | no-op: no file is created or opened                                      |
+| `{date}`          | replaced by `YYYY-MM-DD` (local time) of the entry; a new day uses a new file |
+| `{tag}`           | one file per tag of the entry (see below); no tag is `default`; unsafe characters become `_` |
+| `%q`              | an entry whose label has `%q` is never written to the file; stderr still gets it, also with `console: false` |
+| Stamp             | local time of the entry, first line only; not added to `json` lines      |
+| Writes            | synchronous; one descriptor per resolved path; missing directories created |
+| Failure           | one warning on stderr; later entries only go to stderr; an entry is never lost with `console: false` |
+| `logger`          | with `logger` and no template there is no text output, so the file stays empty |
+| Internal messages | warnings and internal errors go to stderr only                           |
+
+Not included: rotation by size, retention, asynchronous streams.
+
+#### One file per tag
+
+`{tag}` writes an entry to one file per effective tag, with the same text and
+stamp in each file; stderr receives it once.
+
+```ts
+debuggy.configure({ file: "logs/{tag}-{date}.log" });
+
+debuggy("[SQL] users")(query());          // logs/SQL-2026-11-29.log
+debuggy("[SQL][SLOW] users")(query());    // logs/SQL-2026-11-29.log and logs/SLOW-2026-11-29.log
+debuggy("[HTTP:users] show")(handler());  // logs/HTTP_users-2026-11-29.log
+debuggy("plain label")(1);                // logs/default-2026-11-29.log
+```
+
+| `path`                  | `[SQL]` on 2026-11-29       | `[HTTP:users]` on 2026-11-30     |
+| ----------------------- | --------------------------- | -------------------------------- |
+| `logs/{tag}.log`        | `logs/SQL.log`              | `logs/HTTP_users.log`            |
+| `logs/{tag}-{date}.log` | `logs/SQL-2026-11-29.log`   | `logs/HTTP_users-2026-11-30.log` |
+| `logs/{date}/{tag}.log` | `logs/2026-11-29/SQL.log`   | `logs/2026-11-30/HTTP_users.log` |
+
+`{tag}` and `{date}` are resolved for each entry, in any order and in directory
+names. Other ways to split files, without `{tag}`:
+
+```ts
+// One instance per file
+const sql = debuggy.create({ file: "logs/SQL.log" });
+const http = debuggy.create({ file: "logs/HTTP.log" });
+
+sql("[SQL] users")(query());
+http("[HTTP] show")(handler());
+
+// The same, with the tags declared once and no tag in the label
+const sql2 = debuggy.create({ tags: "SQL", file: "logs/SQL.log" });
+const http2 = debuggy.create({ tags: "HTTP", file: "logs/HTTP.log" });
+
+sql2("users")(query());
+http2("show")(handler());
+```
+
+Notes: a character outside `A-Z a-z 0-9 _ . -` in a tag becomes `_`
+(`HTTP:users` is `HTTP_users`) and a tag made only of dots becomes `_`; tags that
+give the same name (`HTTP:users`, `HTTP_users`, and `SQL` / `sql` on
+case-insensitive file systems) share one file. `SLOW` from `slowMs` is a marker,
+not a tag. One descriptor stays open per resolved path.
 
 ### `logger` and `DebuggyEntry`
 
@@ -230,6 +352,10 @@ is suppressed. A template, if one applies, still runs.
 | `json`    | one JSON object per line (NDJSON)                  |
 
 A label with meta placeholders replaces the `pretty` and `compact` layouts.
+Every rendered result or error text is limited by `maxLength` (default `2000`,
+`0` = unlimited); a value in a `json` line that is longer than that becomes
+truncated text and the line gets `resultTruncated` or `errorTruncated: true`.
+`logger` entries always carry the raw value.
 `pretty` and `compact` apply the title's style markup when colors are enabled.
 `json` always emits the structured entry, never contains escape codes, and keeps
 the original `label` string. A template, when used, controls its own output.
@@ -268,10 +394,12 @@ regular import. The module is listed in `sideEffects`, so bundlers keep it.
 | `DebuggyConfig`                   | augmentable global config (`requireTag`)  |
 | `TypedDebuggy<T, Req>`            | type of `debuggy` / `create()` results    |
 | `ValidateLabel`, `ValidateList`   | literal label / filter validation         |
+| `ValidateTagList`, `SplitTags`    | `tags` option validation / `"A\|B, C"` split into a tuple |
 | `TemplateFn`, `TemplateContext`   | template types                            |
 | `Passthrough`                     | function returned by `debuggy(label)`: `(): void` and `<V>(value: V): V` |
 | `StyleCode`                       | letters allowed inside `<...>` style markup |
 | `DebuggyOptions`, `ResolvedOptions`, `GlobalOptions` | options                |
+| `LogFileOptions`                  | `file` option (log file)                  |
 | `DebuggyEntry`                    | logger entry                              |
 
 `@en32/debuggy/types` exposes the same declarations and can also be used as the

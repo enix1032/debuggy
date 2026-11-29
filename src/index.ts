@@ -11,6 +11,7 @@ export type {
   DebuggyOptions,
   EnableFn,
   GlobalOptions,
+  LogFileOptions,
   OutputFormat,
   Passthrough,
   RegisteredTag,
@@ -18,6 +19,7 @@ export type {
   ResolvedOptions,
   SourceMode,
   Status,
+  SplitTags,
   StyleCode,
   TagPattern,
   TagRegistry,
@@ -28,4 +30,5 @@ export type {
   TypedDebuggy,
   ValidateLabel,
   ValidateList,
+  ValidateTagList,
 } from "./types.ts";

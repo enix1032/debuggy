@@ -80,11 +80,11 @@ markup colors the title (see [Styles](#styles)).
 | ---- | ----------------------------------------- | ---- | ------------------------------------ |
 | `%x` | expression text                           | `%e` | duration (`12.48ms`)                 |
 | `%v` | destination variable                      | `%S` | status                               |
-| `%p` | `file:line:col`                           | `%T` | ISO timestamp                        |
+| `%p` | `file:line:col`                           | `%T` | ISO timestamp (UTC)                  |
 | `%f` | file name                                 | `%g` | tags (`SQL,SLOW`)                    |
 | `%l` | `line:col`                                | `%m` | heap delta (`+1.2MB`)                |
 | `%n` | enclosing function (or scope name)        | `%c` | element count                        |
-|      |                                           | `%k` | result type (`Array(3)`)             |
+| `%D` | local date and time (`2026-11-29 15:03:12`) | `%k` | result type (`Array(3)`)           |
 
 ```ts
 debuggy(`[SQL] %f:%l %n took %e %k %J`)(q);
@@ -92,6 +92,25 @@ debuggy(`[SQL] %f:%l %n took %e %k %J`)(q);
 ```
 
 Multi-line results in a custom layout are placed on their own lines.
+
+`%T` is the ISO timestamp in UTC (`2026-11-29T07:03:12.481Z`); `%D` is the same
+moment in local time as `YYYY-MM-DD hh:mm:ss` (24 hours, no milliseconds, not
+affected by the system locale). Both are taken when the entry is logged, that is
+when the value settles, not when `debuggy(label)` is called.
+
+```ts
+debuggy("[JOB] %D start %n")();
+// [JOB] 2026-11-29 15:03:12 start nightlySync
+```
+
+`%q` is a marker: it prints nothing and keeps the entry **out of the log file**
+(see [Log file](#log-file)). The terminal and `logger` still receive it. It can
+stand anywhere in the title, never counts as a placeholder (so the layout and the
+template do not change) and can be escaped as `%%q`.
+
+```ts
+debuggy("[SQL] users %q")(rows); // terminal only, not written to the log file
+```
 
 ## Scopes
 
@@ -230,6 +249,31 @@ export const idbg = debuggy.create<DebugTag, true>({ template: Label });
 idbg("[APP] Hello world")();   // [APP] Hello world  src/main.ts:12:3
 ```
 
+## Tags per instance or call
+
+The `tags` option adds tags to every label of an instance, so the labels do not
+need `[TAG]` blocks:
+
+```ts
+const sql = debuggy.create({ tags: "SQL" });
+const http = debuggy.create({ tags: "HTTP|GET" });   // or "HTTP, GET" or ["HTTP", "GET"]
+
+sql("users")(query());          // same as debuggy("[SQL] users")(query())
+http("show")(handler());        // same as debuggy("[HTTP][GET] show")(handler())
+debuggy("save", { tags: "AUDIT" })(write());   // one call
+```
+
+- Several tags are separated by a comma, `|` or a space; arrays work too. A tag may
+  only contain `A-Z a-z 0-9 _ . : -`; anything else is ignored with one warning.
+- The effective tags are the tags of the instance, then of the call, then of the
+  label, without duplicates. They are used by the filter, the output prefix,
+  `entry.tags` / `ctx.tags` and the `{tag}` log file placeholder.
+- Chained `create()` calls accumulate their tags:
+  `debuggy.create({ tags: "DB" }).create({ tags: "SLOW" })` logs `[DB][SLOW]`.
+- `tags` is not available in `configure()` (a tag on every entry would be useless).
+- With `requireTag` (see [Compile-time tag validation](#compile-time-tag-validation-optional)),
+  `create({ tags })` returns a function whose labels need no tag.
+
 ## Tag filter
 
 ```ts
@@ -240,7 +284,8 @@ debuggy.disable();                   // nothing
 debuggy.reset();                     // back to the DEBUGGY env value
 ```
 
-Patterns are case-insensitive, support `*` wildcards (`HTTP:*`) and `-` exclusions
+Patterns are separated by a comma, `|` or whitespace (`"SQL|POST"`), are
+case-insensitive, and support `*` wildcards (`HTTP:*`) and `-` exclusions
 (which always win). Untagged labels are printed only when the filter contains `*`
 (the default when `DEBUGGY` is unset).
 
@@ -304,6 +349,110 @@ Lazy query builders (Knex, Mongoose `Query`, Prisma) run on every `.then()`, so
 use `{ thenable: "wrap" }` for them. A frozen target or a failing Proxy falls back
 to `skip` silently.
 
+## Log file
+
+Set `file` to mirror the text output to a file. It works in development mode
+only; in production no file is created or opened.
+
+```ts
+debuggy.configure({ file: "logs/debug.log" });                            // terminal + file
+debuggy.configure({ file: { path: "logs/debug.log", console: false } });  // file only
+const sql = debuggy.create({ file: "logs/sql-{date}.log" });              // one file per day
+debuggy("[HOT] loop", { file: false })(value);                            // off for one call
+```
+
+```
+2026-11-29 15:03:12 [SQL] Userdata
+  ├─ at     : src/services/user.ts:42:19
+  └─ result : ...
+```
+
+| `file` field | Default | Description                                                         |
+| ------------ | ------- | ------------------------------------------------------------------- |
+| `path`       | —       | Relative to `process.cwd()` or absolute. `{date}` becomes `YYYY-MM-DD` (local time), `{tag}` the tag name, see [One file per tag](#one-file-per-tag) |
+| `append`     | `true`  | `false` truncates the file once per process                         |
+| `console`    | `true`  | Also write to stderr; `false` writes to the file only               |
+| `stamp`      | `true`  | Prefix the first line of each entry with `YYYY-MM-DD hh:mm:ss`      |
+
+A string is shorthand for `{ path }`. `file: false` disables a file inherited from
+`create()`, `configure()` or `DEBUGGY_FILE`.
+
+- The file receives the same text as the terminal, without colors. Layouts,
+  templates (`ctx.write()`) and `format: "compact"` all work the same way.
+- `json` lines are written as is: they already carry `timestamp`, so no prefix is
+  added and the file stays valid NDJSON.
+- A `%D` in the label together with `stamp: true` prints the time twice; set
+  `stamp: false` when the label carries its own timestamp.
+- A template that calls `ctx.write()` several times (for example `compose`) gets
+  one prefix per call.
+- Missing directories are created. Writes are synchronous, so entries keep their
+  order and survive a crash.
+- If the file cannot be opened or written, one warning is printed and entries keep
+  going to stderr, even with `console: false`.
+- With `logger` and no template there is no text output, so nothing is written to
+  the file. Use `format: "json"`, or write the file from the `logger`.
+- There is no rotation or size limit: use `{date}` or an external tool such as
+  `logrotate`. Results can contain sensitive data, so keep the log directory out
+  of version control.
+- Several processes can append to the same file; short entries are safe, very large
+  ones may interleave.
+- A `%q` in the label keeps that entry out of the file (stderr still gets it, even
+  with `console: false`). `{ file: false }` does the same for one call.
+
+### One file per tag
+
+Put `{tag}` in the path and every tag gets its own file. Three ways, from the
+simplest to the most automatic:
+
+```ts
+// 1. One instance per file (works without {tag}); the tag is written in the label
+const sql = debuggy.create({ file: "logs/SQL.log" });
+const http = debuggy.create({ file: "logs/HTTP.log" });
+
+sql("[SQL] users")(query());
+http("[HTTP] show")(handler());
+
+// 2. Tags declared once per instance, so the labels need no tag
+const sql2 = debuggy.create({ tags: "SQL", file: "logs/SQL.log" });
+const http2 = debuggy.create({ tags: "HTTP|GET", file: "logs/HTTP.log" });
+
+sql2("users")(query());
+http2("show")(handler());
+
+// 3. Automatic routing with {tag} (recommended)
+debuggy.configure({ file: "logs/{tag}-{date}.log" });
+const sql3 = debuggy.create({ tags: "SQL" });
+
+sql3("users")(query());         // logs/SQL-2026-11-29.log
+sql3("users %q")(query());      // terminal only
+```
+
+With `{tag}`:
+
+- An entry is written to one file per tag: `[SQL][SLOW]` goes to `SQL` and `SLOW`
+  files. It is printed to stderr only once.
+- An entry without tag goes to `default` (`logs/default.log`).
+- Characters that are unsafe in file names become `_`: `HTTP:users` is written to
+  `HTTP_users.log`. A tag made only of dots (`.`, `..`) becomes `_`.
+- `{tag}` and `{date}` are resolved separately for each entry, in any order and
+  also in directory names:
+
+| `path`                   | `[SQL]` on 2026-11-29       | `[HTTP:users]` on 2026-11-30      |
+| ------------------------ | --------------------------- | --------------------------------- |
+| `logs/{tag}.log`         | `logs/SQL.log`              | `logs/HTTP_users.log`             |
+| `logs/{tag}-{date}.log`  | `logs/SQL-2026-11-29.log`   | `logs/HTTP_users-2026-11-30.log`  |
+| `logs/{date}/{tag}.log`  | `logs/2026-11-29/SQL.log`   | `logs/2026-11-30/HTTP_users.log`  |
+
+`logs/{tag}-{date}.log` gives every tag its own file per day. Use
+`logs/{date}/{tag}.log` to archive or delete a whole day at once.
+
+- `HTTP:users` and `HTTP_users` share one file, and on case-insensitive file
+  systems so do `SQL` and `sql`.
+- A path without `{tag}` keeps writing one file per entry, as before.
+- `SLOW` from `slowMs` or the `Timing` template is a marker, not a tag: only a
+  `[SLOW]` written as a tag creates a `SLOW` file.
+- `DEBUGGY_FILE` accepts `{tag}` and `{date}` as well.
+
 ## Options
 
 | Option      | Default    | Description                                             |
@@ -311,7 +460,7 @@ to `skip` silently.
 | `source`    | `"auto"`   | `true` shows `expr`/`var`; `"auto"` reads lazily; `false` never |
 | `thenable`  | `"skip"`   | `"skip" \| "wrap" \| "observe"`                         |
 | `depth`     | `2`        | Inspect depth for `%o`                                  |
-| `maxLength` | `2000`     | Max rendered length                                     |
+| `maxLength` | `2000`     | Max length of each rendered result or error text; `0` = unlimited |
 | `maxRows`   | `50`       | Max rows for `%t`                                       |
 | `format`    | `"pretty"` | `"pretty" \| "compact" \| "json"` (NDJSON)              |
 | `timestamp` | `false`    | Add a timestamp row / entry field                       |
@@ -320,6 +469,8 @@ to `skip` silently.
 | `stack`     | `false`    | Show the stack of rejected errors                       |
 | `slowMs`    | —          | Mark entries slower than this as `(SLOW)`               |
 | `logger`    | —          | Receives every `DebuggyEntry`; suppresses built-in output |
+| `file`      | —          | Mirror text output to a file, see [Log file](#log-file)   |
+| `tags`      | —          | Tags added to every label (`create()` or one call), see [Tags per instance or call](#tags-per-instance-or-call) |
 | `template`  | —          | Default template of the instance or call: registered name or inline function |
 
 Precedence: per call > `create()` defaults > `configure()` > environment > built-in.
@@ -332,12 +483,21 @@ Precedence: per call > `create()` defaults > `configure()` > environment > built
 | `DEBUGGY_THENABLE`  | `skip` / `wrap` / `observe`              |
 | `DEBUGGY_FORMAT`    | `pretty` / `compact` / `json`            |
 | `DEBUGGY_DEPTH`     | inspect depth                            |
+| `DEBUGGY_FILE`      | log file path, see [Log file](#log-file)  |
 | `NO_COLOR`          | disable colors (and remove style markup) |
 | `FORCE_COLOR`       | enable colors even when stderr is not a TTY |
 
 ## Notes and limitations
 
-- Output goes to **stderr**, one atomic write per entry.
+- Output goes to **stderr**, one atomic write per entry (and to the log file when
+  `file` is set).
+- `maxLength` limits each rendered result or error text (every placeholder
+  separately) in the built-in layouts, `json` lines and the ready-made templates.
+  The cut text ends with `… (N more chars)`. In `json` lines the value becomes the
+  truncated text and the line gets `resultTruncated` or `errorTruncated: true`, so
+  it stays valid JSON. Table rows and cells (`maxRows`, 80 characters per cell) and
+  `logger` entries are not affected. A value is rendered in full before it is cut:
+  the limit protects the size of the output, not CPU or memory for huge values.
 - Labels written before this feature that contain `<<` now print a single `<`.
 - Errors in templates, renderers, or loggers are caught and reported as a single
   stderr line; they never affect the application.
@@ -410,6 +570,8 @@ Runnable examples are in [`examples/`](./examples) (they import from the relativ
 | [`07-report-styles.ts`](./examples/07-report-styles.ts)       | `Classic`, `Hash`, `Banner`, `Warning`, `Danger`, `Debug`, `Info`, `highlight()`, `level()` |
 | [`08-global.ts`](./examples/08-global.ts)                     | `@en32/debuggy/global` |
 | [`09-instances-and-label-only.ts`](./examples/09-instances-and-label-only.ts) | `create({ template })`, label-only calls, `Label` |
+| [`10-log-file.ts`](./examples/10-log-file.ts)                 | `file` option, `{date}`, `console: false`, NDJSON file, `%D` |
+| [`11-log-per-tag.ts`](./examples/11-log-per-tag.ts)           | `tags` option, `{tag}` log files, `%q`                   |
 
 ```bash
 DEBUGGY='*' bun examples/02-async-handlers.ts
